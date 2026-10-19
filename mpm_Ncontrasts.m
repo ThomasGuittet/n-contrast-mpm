@@ -1,4 +1,4 @@
-function mpm_Ncontrasts(contrasts, b1map, outdir, threshold, r2sfamethod)
+function mpm_Ncontrasts(contrasts, b1map, outdir, threshold, r2sfamethod, b1scaling)
 % Compute T1, PD and R2* from any number of flip angle acquisitions
 %
 % Reads metadata from sidecar json files
@@ -13,9 +13,11 @@ function mpm_Ncontrasts(contrasts, b1map, outdir, threshold, r2sfamethod)
 %                  ["ern_e1.nii", "ern_e2.nii", "ern_e3.nii"]};
 % outdir:      output directory
 % b1map:       path(s) of B1map resliced to MPM space; can be one per contrast or just one
-% threshold:   threshold to mask low intensity data for T1 map calculation
+% threshold:   threshold to mask low intensity data for T1 map calculation. Default: 0.
 % r2sfamethod: method to account for flip-angle dependence of R2* estimation
-%              ('none' or 'linear').
+%              ('none' or 'linear'). Default: 'none'.
+% b1scaling:   multiplier to convert input B1 map into the ratio
+%              (actual flip angle)/(nominal flip angle). Default: 0.01 (units of percent).
 
 Vref = spm_vol(char(contrasts{1}(1)));
 Vref = Vref(1); % in case the first file is 4D
@@ -23,6 +25,18 @@ Vref = Vref(1); % in case the first file is 4D
 % ensure there is a B1 map for each contrast
 if (ischar(b1map) && size(b1map,1)==1) || isscalar(b1map)
     b1map = repmat(b1map,length(contrasts),1);
+end
+
+if ~exist('threshold','var')
+    threshold = 0;
+end
+
+if ~exist('r2sfamethod','var')
+    r2sfamethod = 'none';
+end
+
+if ~exist('b1scaling','var')
+    b1scaling = 0.01;
 end
 
 %% Get files
@@ -82,7 +96,7 @@ for z=1:Vref.dim(3) % process data by slice
         end
         weightedData(c).data(weightedData(c).data<eps) = eps;
 
-        B1 = hmri_read_vols(spm_vol(char(b1map(c,:))),Vref,z,3)*0.01;
+        B1 = hmri_read_vols(spm_vol(char(b1map(c,:))),Vref,z,3)*b1scaling;
         weightedData(c).fa = weightedData(c).fanom*B1;
     end
 
