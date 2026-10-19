@@ -12,7 +12,8 @@ function mpm_Ncontrasts(contrasts, b1map, outdir, threshold, r2sfamethod, b1scal
 %                  ["T1w_e1.nii", "T1w_e2.nii", "T1w_e3.nii"],
 %                  ["ern_e1.nii", "ern_e2.nii", "ern_e3.nii"]};
 % outdir:      output directory
-% b1map:       path(s) of B1map resliced to MPM space; can be one per contrast or just one
+% b1map:       path(s) of B1map resliced to MPM space; can be one per contrast
+%              or just one. Must be a character array.
 % threshold:   threshold to mask low intensity data for T1 map calculation. Default: 0.
 % r2sfamethod: method to account for flip-angle dependence of R2* estimation
 %              ('none' or 'linear'). Default: 'none'.
@@ -27,20 +28,21 @@ if (ischar(b1map) && size(b1map,1)==1) || isscalar(b1map)
     b1map = repmat(b1map,length(contrasts),1);
 end
 
-if ~exist('threshold','var')
+if ~exist('threshold','var') || isempty(threshold)
     threshold = 0;
 end
 
-if ~exist('r2sfamethod','var')
+if ~exist('r2sfamethod','var') || isempty(r2sfamethod)
     r2sfamethod = 'none';
 end
 
-if ~exist('b1scaling','var')
+if ~exist('b1scaling','var') || isempty(b1scaling)
     b1scaling = 0.01;
 end
 
 %% Get files
 % Extract metadata
+doR2star = false;
 for c = length(contrasts):-1:1 % allocate backwards to get rid of matlab warnings about needing preallocation
     currentFiles = contrasts{c}(:);
     nFiles = length(currentFiles);
@@ -77,63 +79,73 @@ for c = length(contrasts):-1:1 % allocate backwards to get rid of matlab warning
     assert(length(weightedData(c).TE) == nEchoes, "There must be as many TEs as files per contrast!")
     weightedData(c).TR = weightedData(c).TR(end);
     weightedData(c).fanom = fa(end);
+    if length(weightedData(c).TE)>1
+        doR2star = true;
+    end
 end
 
 %% Fit R2*
-R2star = nan(Vref.dim);
-DeltaR2star = nan(Vref.dim);
-extrapolated = cell(length(V),1);
-for c = 1:length(V)
-    extrapolated{c} = nan(Vref.dim);
-end
-spm_progress_bar('Init',Vref.dim(3),'R2* fit');
-for z=1:Vref.dim(3) % process data by slice
+if doR2star
+    R2star = nan(Vref.dim);
+    DeltaR2star = nan(Vref.dim);
+    extrapolated = cell(length(V),1);
     for c = 1:length(V)
-        nEchoes = length(V{c});
-        weightedData(c).data = nan([Vref.dim(1:2),nEchoes]);
-        for fIdx = 1:nEchoes
-            weightedData(c).data(:,:,fIdx) = spm_slice_vol(V{c}(fIdx),spm_matrix([0 0 z]),Vref.dim(1:2),0);
+        extrapolated{c} = nan(Vref.dim);
+    end
+    spm_progress_bar('Init',Vref.dim(3),'R2* fit');
+    for z=1:Vref.dim(3) % process data by slice
+        for c = 1:length(V)
+            nEchoes = length(V{c});
+            weightedData(c).data = nan([Vref.dim(1:2),nEchoes]);
+            for fIdx = 1:nEchoes
+                weightedData(c).data(:,:,fIdx) = spm_slice_vol(V{c}(fIdx),spm_matrix([0 0 z]),Vref.dim(1:2),0);
+            end
+            weightedData(c).data(weightedData(c).data<eps) = eps;
+
+            B1 = hmri_read_vols(spm_vol(char(b1map(c,:))),Vref,z,3)*b1scaling;
+            weightedData(c).fa = weightedData(c).fanom*B1;
         end
-        weightedData(c).data(weightedData(c).data<eps) = eps;
 
-        B1 = hmri_read_vols(spm_vol(char(b1map(c,:))),Vref,z,3)*b1scaling;
-        weightedData(c).fa = weightedData(c).fanom*B1;
+        [R2star(:,:,z),extrapolatedz,DeltaR2star(:,:,z)] = weighted2R2s(weightedData,"WLS1",r2sfamethod);
+
+        for c = 1:length(contrasts)
+            extrapolated{c}(:,:,z) = extrapolatedz{c};
+        end
+        spm_progress_bar('Set',z);
     end
+    spm_progress_bar('Clear');
 
-    [R2star(:,:,z),extrapolatedz,DeltaR2star(:,:,z)] = weighted2R2s(weightedData,"WLS1",r2sfamethod);
+    Vout = Vref;
+    Vout.dt(1) = spm_type('float32');
+    Vout.fname = char(fullfile(outdir,"R2starMap.nii"));
+    spm_write_vol(Vout,R2star);
 
+    Vout.fname = char(fullfile(outdir,"DeltaR2starMap.nii"));
+    spm_write_vol(Vout,DeltaR2star);
+
+    TEzerofile = cell(length(contrasts),1);
     for c = 1:length(contrasts)
-        extrapolated{c}(:,:,z) = extrapolatedz{c};
+        file = char(contrasts{c}(1));
+        TEzerofile{c} = fullfile(char(outdir),spm_file(spm_file(file,'suffix',['_con-',num2str(c),'_TEzero']),'filename'));
+        Vout.fname = TEzerofile{c};
+        spm_write_vol(Vout,extrapolated{c});
+
+        % also output a sidecar file
+        json = jsondecode(fileread(strrep(file,".nii",".json")));
+        json.EchoTime = 0;
+        json.EchoNumber = 0;
+        fid = fopen(strrep(TEzerofile{c},".nii",".json"), 'w');
+        fprintf(fid, "%s", jsonencode(json, "PrettyPrint",true));
+        fclose(fid);
     end
-    spm_progress_bar('Set',z);
+
+    clear R2star extrapolated
+else
+    TEzerofile = cell(length(contrasts),1);
+    for c = 1:length(contrasts)
+        TEzerofile{c} = char(contrasts{c});
+    end
 end
-spm_progress_bar('Clear');
-
-Vout = Vref;
-Vout.dt(1) = spm_type('float32');
-Vout.fname = char(fullfile(outdir,"R2starMap.nii"));
-spm_write_vol(Vout,R2star);
-
-Vout.fname = char(fullfile(outdir,"DeltaR2starMap.nii"));
-spm_write_vol(Vout,DeltaR2star);
-
-TEzerofile = cell(length(contrasts),1);
-for c = 1:length(contrasts)
-    file = char(contrasts{c}(1));
-    TEzerofile{c} = fullfile(char(outdir),spm_file(spm_file(file,'suffix',['_con-',num2str(c),'_TEzero']),'filename'));
-    Vout.fname = TEzerofile{c};
-    spm_write_vol(Vout,extrapolated{c});
-
-    % also output a sidecar file
-    json = jsondecode(fileread(strrep(file,".nii",".json")));
-    json.EchoTime = 0;
-    json.EchoNumber = 0;
-    fid = fopen(strrep(TEzerofile{c},".nii",".json"), 'w');
-    fprintf(fid, "%s", jsonencode(json, "PrettyPrint",true));
-    fclose(fid);
-end
-
-clear R2star extrapolated
 
 %%
 for c = length(contrasts):-1:1
@@ -142,6 +154,7 @@ for c = length(contrasts):-1:1
 end
 
 %% Fit R1 if we have enough contrasts
+%TODO: Check that TEs of the data match.
 if length(contrasts)>1
     T1 = nan(Vref.dim);
     A  = nan(Vref.dim);
@@ -186,6 +199,9 @@ if length(contrasts)>1
         spm_progress_bar('Set',z);
     end
     spm_progress_bar('Clear');
+
+    Vout = Vref;
+    Vout.dt(1) = spm_type('float32');
 
     VT1 = Vout;
     VT1.fname = char(fullfile(outdir,"T1map.nii"));
