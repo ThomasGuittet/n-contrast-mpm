@@ -29,7 +29,8 @@ function mpm_Ncontrasts(contrasts, b1map, outdir, threshold, r2sfamethod, b1scal
 %     necessarily identical to that of the other contrasts, so this may bias R2*.
 %   - MTsat is computed from them with hmri_calc_MTsat, using the A and R1
 %     fitted from the other contrasts (at least two are needed) and the B1 map.
-%     It is written to MTsatmap.nii in percent units. No residual B1 correction of
+%     It is written to MTsatmap.nii (MTsatmap_con-N.nii if there are several
+%     MT-weighted contrasts) in percent units. No residual B1 correction of
 %     MTsat is applied.
 %   - r2sfamethod 'linear' cannot be used with them.
 
