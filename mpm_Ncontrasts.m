@@ -1,5 +1,6 @@
 function mpm_Ncontrasts(contrasts, b1map, outdir, threshold, r2sfamethod, b1scaling)
-% Compute T1, PD and R2* from any number of flip angle acquisitions
+% Compute T1, PD and R2* from any number of flip angle acquisitions, and
+% MTsat from MT-weighted acquisitions
 %
 % Reads metadata from sidecar json files
 %
@@ -19,6 +20,18 @@ function mpm_Ncontrasts(contrasts, b1map, outdir, threshold, r2sfamethod, b1scal
 %              ('none' or 'linear'). Default: 'none'.
 % b1scaling:   multiplier to convert input B1 map into the ratio
 %              (actual flip angle)/(nominal flip angle). Default: 0.01 (units of percent).
+%
+% MT-weighted contrasts:
+%   A contrast is MT-weighted if "MTState" is true in its (BIDS) json files.
+%   Without this field (e.g. hMRI-style json), it is not considered as MT-weighted.
+%   - They are included in the R2* fit, so that they can be extrapolated to
+%     TE=0, but not in the T1/PD fit. R2* of MT-weighted data is not
+%     necessarily identical to that of the other contrasts, so this may bias R2*.
+%   - MTsat is computed from them with hmri_calc_MTsat, using the A and R1
+%     fitted from the other contrasts (at least two are needed) and the B1 map.
+%     It is written to MTsatmap.nii in percent units. No residual B1 correction of
+%     MTsat is applied.
+%   - r2sfamethod 'linear' cannot be used with them.
 
 Vref = spm_vol(char(contrasts{1}(1)));
 Vref = Vref(1); % in case the first file is 4D
@@ -52,6 +65,7 @@ for c = length(contrasts):-1:1 % allocate backwards to get rid of matlab warning
     weightedData(c).TE = [];
     weightedData(c).TR = [];
     fa = [];
+    mtState = false(1,nFiles);
     for fIdx = nFiles:-1:1
         imageFile = currentFiles(fIdx);
         fid = fopen(strrep(imageFile,"nii","json"), 'r');
@@ -69,20 +83,29 @@ for c = length(contrasts):-1:1 % allocate backwards to get rid of matlab warning
             else % old BIDS
                 weightedData(c).TR(fIdx) = bidsJson.RepetitionTime;
             end
+            if isfield(bidsJson,'MTState')
+                mtState(fIdx) = logical(bidsJson.MTState);
+            end
         end
         fa(fIdx) = deg2rad(bidsJson.FlipAngle);
 
         assert(weightedData(c).TR(fIdx) == weightedData(c).TR(end), "TR must match within a contrast!")
         assert(fa(fIdx) == fa(end), "Flip angle must match within a contrast!")
+        assert(mtState(fIdx) == mtState(end), "MTState must match within a contrast!")
     end
     weightedData(c).TE = weightedData(c).TE(:);
     assert(length(weightedData(c).TE) == nEchoes, "There must be as many TEs as files per contrast!")
     weightedData(c).TR = weightedData(c).TR(end);
     weightedData(c).fanom = fa(end);
+    weightedData(c).MT = mtState(end);
     if length(weightedData(c).TE)>1
         doR2star = true;
     end
 end
+
+% The linear r2sfamethod cannot be used with MTw data
+assert(~(strcmp(r2sfamethod,'linear') && any([weightedData.MT])), ...
+    "r2sfamethod 'linear' cannot be used with MT-weighted contrasts!")
 
 %% Fit R2*
 if doR2star
@@ -148,28 +171,37 @@ else
 end
 
 %%
-for c = length(contrasts):-1:1
-    dat0(c).TR    = weightedData(c).TR;
-    dat0(c).fanom = weightedData(c).fanom;
+% MT-weighted contrasts are excluded from the R1 and A fit: they are only used for MTsat
+noMT = find(~[weightedData.MT]);
+MTidx = find([weightedData.MT]);
+for k = length(noMT):-1:1
+    c = noMT(k);
+    dat0(k).TR    = weightedData(c).TR;
+    dat0(k).fanom = weightedData(c).fanom;
 end
 
 %% Fit R1 if we have enough contrasts
 %TODO: Check that TEs of the data match.
-if length(contrasts)>1
+if length(noMT)>1
     T1 = nan(Vref.dim);
     A  = nan(Vref.dim);
     mu = zeros(Vref.dim(1:2));
+    MTsat = cell(1,length(MTidx));
+    for m = 1:length(MTidx)
+        MTsat{m} = nan(Vref.dim);
+    end
     spm_progress_bar('Init',Vref.dim(3),'T1 fit');
     for z = 1:Vref.dim(3) % process data by slice
-        for c = 1:length(contrasts)
-            dat0(c).data = hmri_read_vols(spm_vol(TEzerofile{c}),Vref,z,3);
+        for k = 1:length(noMT)
+            c = noMT(k);
+            dat0(k).data = hmri_read_vols(spm_vol(TEzerofile{c}),Vref,z,3);
 
             % voxelwise flip angle estimates
             B1 = hmri_read_vols(spm_vol(char(b1map(c,:))),Vref,z,3)*0.01;
-            dat0(c).fa = B1*dat0(c).fanom;
+            dat0(k).fa = B1*dat0(k).fanom;
 
             % compute mean signal for model comparison later
-            mu = mu + dat0(c).data/length(contrasts);
+            mu = mu + dat0(k).data/length(noMT);
         end
 
         mask = dat0(1).data>threshold;
@@ -179,14 +211,14 @@ if length(contrasts)>1
         % compare residual from fit with residual assuming constant signal
         resfit = zeros(Vref.dim(1:2));
         resmu  = zeros(Vref.dim(1:2));
-        for c=1:length(contrasts)
-            resfit = resfit + (dat0(c).data - Aloc.*hmri_test_utils.ernst(dat0(c).fa, dat0(c).TR, 1./T1loc)).^2;
-            resmu  = resmu  + (dat0(c).data - mu).^2;
+        for k=1:length(noMT)
+            resfit = resfit + (dat0(k).data - Aloc.*hmri_test_utils.ernst(dat0(k).fa, dat0(k).TR, 1./T1loc)).^2;
+            resmu  = resmu  + (dat0(k).data - mu).^2;
         end
 
         % Akaike information criterion as measure of goodness of fit
-        aicfit = 2*2 + length(contrasts)*log(resfit);
-        aicmu  = 2*1 + length(contrasts)*log(resmu);
+        aicfit = 2*2 + length(noMT)*log(resfit);
+        aicmu  = 2*1 + length(noMT)*log(resmu);
         mubetter = aicmu < aicfit;
 
         % Replace A and T1 if constant signal gives better fit to data
@@ -195,6 +227,16 @@ if length(contrasts)>1
 
         A(:,:,z)  = Aloc;
         T1(:,:,z) = T1loc;
+
+        % MTsat from the MT-weighted contrasts (at TE=0), using the A and R1 just fitted
+        for m = 1:length(MTidx)
+            c = MTidx(m);
+            MTw.data = hmri_read_vols(spm_vol(TEzerofile{c}),Vref,z,3);
+            MTw.fa   = weightedData(c).fanom;
+            MTw.TR   = weightedData(c).TR;
+            MTw.B1   = hmri_read_vols(spm_vol(char(b1map(c,:))),Vref,z,3)*b1scaling;
+            MTsat{m}(:,:,z) = hmri_calc_MTsat(MTw, Aloc, 1./T1loc);
+        end
 
         spm_progress_bar('Set',z);
     end
@@ -214,6 +256,13 @@ if length(contrasts)>1
     VA = Vout;
     VA.fname = char(fullfile(outdir,"Amap.nii"));
     spm_write_vol(VA,A);
+
+    for m = 1:length(MTidx)
+        if length(MTidx)>1, tag = sprintf('_con-%d',MTidx(m)); else, tag = ''; end
+        VMT = Vout;
+        VMT.fname = char(fullfile(outdir,"MTsatmap"+tag+".nii"));
+        spm_write_vol(VMT,MTsat{m});
+    end
 
 end
 end
