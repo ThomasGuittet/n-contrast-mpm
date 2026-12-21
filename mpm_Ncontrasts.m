@@ -104,8 +104,9 @@ for c = length(contrasts):-1:1 % allocate backwards to get rid of matlab warning
 end
 
 % The linear r2sfamethod cannot be used with MTw data
-assert(~(strcmp(r2sfamethod,'linear') && any([weightedData.MT])), ...
-    "r2sfamethod 'linear' cannot be used with MT-weighted contrasts!")
+if strcmp(r2sfamethod,'linear') && any([weightedData.MT])
+    error("r2sfamethod 'linear' cannot be used with MT-weighted contrast")
+end
 
 %% Fit R2*
 if doR2star
